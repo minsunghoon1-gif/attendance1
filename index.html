@@ -1,0 +1,1287 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=2.0">
+    <title>온라인 결석계 전자서명 시스템</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Pretendard Font -->
+    <link rel="stylesheet" as="style" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
+    <!-- Font Awesome Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <!-- PDF.js CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <!-- jsPDF CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Pretendard', '-apple-system', 'BlinkMacSystemFont', 'system-ui', 'Roboto', 'sans-serif'],
+                    }
+                }
+            }
+        }
+    </script>
+
+    <style>
+        body {
+            font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+            background-color: #f8fafc;
+            color: #1e293b;
+        }
+
+        /* 서명 모드일 때만 터치 스크롤 차단 */
+        .sign-canvas-active {
+            touch-action: none;
+            cursor: crosshair;
+            pointer-events: auto;
+        }
+        .sign-canvas-scroll {
+            touch-action: pan-x pan-y;
+            cursor: grab;
+            pointer-events: none;
+        }
+
+        /* PDF 오버레이 래퍼: 두 캔버스가 정확히 1:1 겹치도록 설정 */
+        .pdf-stage {
+            position: relative;
+            display: inline-block;
+            line-height: 0;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        .pdf-stage canvas.pdf-base {
+            display: block;
+            max-width: 100%;
+            height: auto;
+            background: #ffffff;
+        }
+        .pdf-stage canvas.pdf-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+
+        /* 인쇄 전용 스타일: 문서 영역만 깔끔하게 출력 */
+        @media print {
+            body * {
+                visibility: hidden;
+            }
+            #printArea, #printArea * {
+                visibility: visible;
+            }
+            #printArea {
+                position: fixed;
+                left: 0;
+                top: 0;
+                width: 100%;
+                margin: 0;
+                padding: 0;
+                background: white;
+            }
+            #printArea img {
+                page-break-after: always;
+                width: 100%;
+                height: auto;
+                display: block;
+            }
+            #printArea img:last-child {
+                page-break-after: auto;
+            }
+            .no-print {
+                display: none !important;
+            }
+        }
+
+        /* 토스트 알림 */
+        @keyframes slideUp {
+            from { transform: translate(-50%, 16px); opacity: 0; }
+            to { transform: translate(-50%, 0); opacity: 1; }
+        }
+        .toast-show {
+            animation: slideUp 0.25s ease-out forwards;
+        }
+
+        ::-webkit-scrollbar { width: 7px; height: 7px; }
+        ::-webkit-scrollbar-track { background: #f1f5f9; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+    <!-- 앱 컨테이너: URL 모드에 따라 필요한 DOM만 동적으로 렌더링 -->
+    <div id="appRoot" class="flex-1 flex flex-col"></div>
+
+    <!-- 공통 토스트 알림 -->
+    <div id="toast" class="hidden fixed bottom-6 left-1/2 -translate-x-1/2 z-[100] bg-slate-900 text-white px-4 py-2.5 rounded-full text-sm font-medium shadow-xl flex items-center space-x-2 no-print max-w-[92vw]">
+        <i id="toastIcon" class="fa-solid fa-circle-check text-emerald-400 shrink-0"></i>
+        <span id="toastMsg" class="truncate">메시지</span>
+    </div>
+
+    <script>
+        // PDF.js Worker 설정
+        if (window.pdfjsLib) {
+            pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        }
+
+        const STORAGE_DOCS_KEY = 'absence_esign_docs_v3';
+        const STORAGE_PIN_KEY = 'absence_esign_pin_v3';
+        const SESSION_AUTH_KEY = 'absence_esign_teacher_auth_v3';
+
+        // 전역 상태 (학부모 직접 서명용)
+        let currentParentDoc = null;
+        let currentParentPage = 1; // 1-based
+        let parentBaseImages = []; // HTMLImageElement[]
+        let parentOverlayStrokes = {}; // { [pageNum]: Array<Stroke> }
+        let parentToolMode = 'sign'; // 'sign' | 'scroll'
+        let parentPenColor = '#0f172a';
+        let parentPenWidth = 3.5; // CSS 픽셀 기준 시각적 두께
+        let isPointerDrawing = false;
+        let activeStroke = null;
+        let activePointerId = null;
+        let parentResizeObserver = null;
+        let hintDismissed = false;
+
+        // 전역 상태 (교사 모달용)
+        let currentModalDoc = null;
+        let currentModalPage = 1;
+
+        // ==========================================
+        // 1. 공통 유틸리티
+        // ==========================================
+        function showToast(message, isError = false) {
+            const toast = document.getElementById('toast');
+            const icon = document.getElementById('toastIcon');
+            document.getElementById('toastMsg').textContent = message;
+            icon.className = isError
+                ? 'fa-solid fa-circle-exclamation text-rose-400 shrink-0'
+                : 'fa-solid fa-circle-check text-emerald-400 shrink-0';
+            toast.classList.remove('hidden');
+            toast.classList.add('toast-show');
+            clearTimeout(window.__toastTimer);
+            window.__toastTimer = setTimeout(() => {
+                toast.classList.add('hidden');
+                toast.classList.remove('toast-show');
+            }, 2800);
+        }
+
+        function getDocs() {
+            try {
+                return JSON.parse(localStorage.getItem(STORAGE_DOCS_KEY)) || [];
+            } catch (e) {
+                return [];
+            }
+        }
+
+        function saveDocs(docs) {
+            try {
+                localStorage.setItem(STORAGE_DOCS_KEY, JSON.stringify(docs));
+                return true;
+            } catch (e) {
+                showToast('브라우저 저장 용량(약 5MB)을 초과했습니다. 기존 결석계를 삭제해 주세요.', true);
+                return false;
+            }
+        }
+
+        function getTeacherPin() {
+            return localStorage.getItem(STORAGE_PIN_KEY) || '0000';
+        }
+
+        function setTeacherPin(newPin) {
+            localStorage.setItem(STORAGE_PIN_KEY, newPin);
+        }
+
+        function removeExtension(filename) {
+            return filename.replace(/\.pdf$/i, '');
+        }
+
+        function formatNow() {
+            const d = new Date();
+            const pad = (n) => String(n).padStart(2, '0');
+            return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        }
+
+        function hasAnySignature(strokesMap) {
+            return Object.values(strokesMap).some(arr => Array.isArray(arr) && arr.length > 0);
+        }
+
+        // ==========================================
+        // 2. 라우팅 진입점 (교사/학부모 DOM 완전 분리)
+        // ==========================================
+        window.addEventListener('DOMContentLoaded', () => {
+            const params = new URLSearchParams(window.location.search);
+            const mode = params.get('mode');
+            const docId = params.get('id');
+
+            if (mode === 'parent') {
+                // 학부모 모드: 교사 관련 UI를 DOM에 전혀 생성하지 않음
+                const doc = docId ? getDocs().find(d => d.id === docId) : null;
+                if (!doc) {
+                    renderParentInvalid();
+                } else {
+                    renderParentApp(doc);
+                }
+            } else {
+                // 교사 모드: PIN 인증 확인
+                if (sessionStorage.getItem(SESSION_AUTH_KEY) === 'true') {
+                    renderTeacherDashboard();
+                } else {
+                    renderTeacherLogin();
+                }
+            }
+        });
+
+        // ==========================================
+        // 3. 학부모 모드 (PDF 위 '보호자 (인)' 직접 서명)
+        // ==========================================
+        function renderParentInvalid() {
+            document.getElementById('appRoot').innerHTML = `
+                <header class="bg-white border-b border-slate-200 h-16 flex items-center justify-center px-4">
+                    <div class="flex items-center space-x-2.5">
+                        <div class="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center">
+                            <i class="fa-solid fa-file-signature text-sm"></i>
+                        </div>
+                        <span class="font-bold text-slate-800">온라인 결석계 전자서명</span>
+                    </div>
+                </header>
+                <main class="flex-1 flex items-center justify-center p-4">
+                    <div class="bg-white border border-slate-200 rounded-2xl shadow-sm max-w-md w-full p-8 text-center space-y-4">
+                        <div class="w-14 h-14 rounded-full bg-rose-50 text-rose-500 flex items-center justify-center mx-auto text-2xl">
+                            <i class="fa-solid fa-link-slash"></i>
+                        </div>
+                        <h1 class="text-lg font-bold text-slate-800">유효하지 않은 결석계 링크입니다</h1>
+                        <p class="text-sm text-slate-500 leading-relaxed">
+                            링크가 만료되었거나 잘못되었습니다.<br>담임 선생님께 다시 문의해 주세요.
+                        </p>
+                    </div>
+                </main>
+            `;
+        }
+
+        function renderParentApp(doc) {
+            currentParentDoc = doc;
+            currentParentPage = 1;
+            parentOverlayStrokes = {};
+            hintDismissed = false;
+            const totalPages = doc.pages.length;
+            const isCompleted = doc.status === 'completed';
+
+            document.getElementById('appRoot').innerHTML = `
+                <header class="bg-white border-b border-slate-200 sticky top-0 z-30 no-print shadow-sm">
+                    <div class="max-w-4xl mx-auto px-4 h-15 py-3 flex items-center justify-between gap-2">
+                        <div class="flex items-center space-x-2.5 min-w-0">
+                            <div class="w-8 h-8 shrink-0 rounded-lg bg-indigo-600 text-white flex items-center justify-center">
+                                <i class="fa-solid fa-file-signature text-sm"></i>
+                            </div>
+                            <div class="min-w-0">
+                                <h1 class="font-bold text-slate-800 text-sm sm:text-base truncate">${doc.title}</h1>
+                                <p class="text-[11px] text-slate-400">발송 일시: ${doc.createdAt}</p>
+                            </div>
+                        </div>
+                        <span id="parentStatusBadge" class="shrink-0 px-3 py-1 rounded-full text-xs font-semibold ${isCompleted ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-700 border border-amber-200'}">
+                            ${isCompleted ? '서명 완료' : '서명 대기중'}
+                        </span>
+                    </div>
+                </header>
+
+                <main class="flex-1 max-w-4xl w-full mx-auto px-3 sm:px-4 py-4 sm:py-6 space-y-4">
+                    <!-- 직접 서명 툴바 (서명 대기 상태일 때만 표시) -->
+                    <section id="parentToolbar" class="${isCompleted ? 'hidden' : ''} bg-white rounded-2xl border border-slate-200 shadow-sm p-3 sm:p-4 space-y-3 sticky top-16 z-20">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <!-- 모드 전환: 바로 서명하기 / 문서 이동·스크롤 -->
+                            <div class="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+                                <button type="button" id="btnModeSign" onclick="setParentToolMode('sign')"
+                                    class="px-3 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition flex items-center gap-1.5 bg-indigo-600 text-white shadow-sm">
+                                    <span>✍️</span> 바로 서명하기
+                                </button>
+                                <button type="button" id="btnModeScroll" onclick="setParentToolMode('scroll')"
+                                    class="px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition flex items-center gap-1.5 text-slate-600 hover:text-slate-900">
+                                    <span>👆</span> 문서 이동·스크롤
+                                </button>
+                            </div>
+
+                            <!-- 실행 취소 / 지우기 -->
+                            <div class="flex items-center gap-1.5">
+                                <button type="button" onclick="undoParentStroke()" class="px-2.5 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-xs font-semibold transition flex items-center gap-1">
+                                    <i class="fa-solid fa-rotate-left"></i> <span>실행 취소</span>
+                                </button>
+                                <button type="button" onclick="clearParentPageStrokes()" class="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-lg text-xs font-semibold transition flex items-center gap-1">
+                                    <i class="fa-solid fa-eraser"></i> <span>지우기</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- 펜 색상, 굵기, 페이지 이동 -->
+                        <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                            <div class="flex items-center gap-3 flex-wrap">
+                                <!-- 색상 -->
+                                <div class="flex items-center gap-1.5">
+                                    <span class="text-[11px] font-semibold text-slate-500">색상</span>
+                                    <button type="button" id="colorBlack" onclick="setParentPenColor('#0f172a')" title="검정"
+                                        class="w-6 h-6 rounded-full bg-slate-900 ring-2 ring-offset-2 ring-indigo-600 transition"></button>
+                                    <button type="button" id="colorBlue" onclick="setParentPenColor('#1d4ed8')" title="파랑"
+                                        class="w-6 h-6 rounded-full bg-blue-700 ring-0 ring-offset-2 ring-indigo-600 transition"></button>
+                                </div>
+                                <!-- 굵기 -->
+                                <div class="flex items-center gap-1.5">
+                                    <span class="text-[11px] font-semibold text-slate-500">굵기</span>
+                                    <button type="button" data-width="2" onclick="setParentPenWidth(2)" class="pen-w-btn px-2 py-0.5 text-[11px] rounded border border-slate-300 text-slate-600 bg-white">가늘게</button>
+                                    <button type="button" data-width="3.5" onclick="setParentPenWidth(3.5)" class="pen-w-btn px-2 py-0.5 text-[11px] rounded border border-indigo-600 text-indigo-700 bg-indigo-50 font-bold">보통</button>
+                                    <button type="button" data-width="5.5" onclick="setParentPenWidth(5.5)" class="pen-w-btn px-2 py-0.5 text-[11px] rounded border border-slate-300 text-slate-600 bg-white">굵게</button>
+                                </div>
+                            </div>
+
+                            ${totalPages > 1 ? `
+                                <div class="flex items-center space-x-2">
+                                    <button type="button" onclick="changeParentPage(-1)" class="w-7 h-7 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs flex items-center justify-center">
+                                        <i class="fa-solid fa-chevron-left"></i>
+                                    </button>
+                                    <span id="parentPageIndicator" class="text-xs font-bold text-slate-700 min-w-[44px] text-center">1 / ${totalPages}</span>
+                                    <button type="button" onclick="changeParentPage(1)" class="w-7 h-7 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs flex items-center justify-center">
+                                        <i class="fa-solid fa-chevron-right"></i>
+                                    </button>
+                                </div>
+                            ` : `<span class="text-xs text-slate-400">총 1페이지</span>`}
+                        </div>
+                    </section>
+
+                    <!-- '보호자 (인)' 자동 안내 힌트 -->
+                    <div id="signGuideHint" class="${isCompleted ? 'hidden' : ''} bg-indigo-50 border border-indigo-200 text-indigo-800 rounded-xl px-4 py-2.5 text-xs sm:text-sm flex items-center justify-between gap-2 transition">
+                        <div class="flex items-center gap-2">
+                            <i class="fa-solid fa-circle-info text-indigo-600 shrink-0"></i>
+                            <span>문서의 <strong class="font-bold underline decoration-indigo-400">보호자 (인)</strong> 위에 직접 서명해 주세요. (모바일에서 화면 이동 시 '문서 이동·스크롤' 버튼을 눌러주세요)</span>
+                        </div>
+                        <button type="button" onclick="hideGuideHint()" class="text-indigo-400 hover:text-indigo-700 shrink-0">
+                            <i class="fa-solid fa-xmark"></i>
+                        </button>
+                    </div>
+
+                    <!-- PDF 문서 + 투명 오버레이 캔버스 스테이지 -->
+                    <section class="bg-slate-200/80 rounded-2xl border border-slate-300 p-2 sm:p-4 flex justify-center overflow-x-auto">
+                        <div id="pdfStage" class="pdf-stage shadow-lg bg-white rounded">
+                            <canvas id="pdfBaseCanvas" class="pdf-base"></canvas>
+                            <canvas id="pdfOverlayCanvas" class="pdf-overlay ${isCompleted ? 'pointer-events-none' : 'sign-canvas-active'}"></canvas>
+                        </div>
+                    </section>
+
+                    <!-- 제출 버튼 (서명 대기 상태) -->
+                    <section id="parentSubmitSection" class="${isCompleted ? 'hidden' : ''} pb-6">
+                        <button type="button" onclick="submitParentSignature()" class="w-full py-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-base rounded-2xl shadow-md transition flex items-center justify-center gap-2">
+                            <i class="fa-solid fa-check-circle text-lg"></i>
+                            <span>서명 완료 및 제출하기</span>
+                        </button>
+                    </section>
+
+                    <!-- 서명 완료 안내 섹션 -->
+                    <section id="parentCompletedSection" class="${isCompleted ? '' : 'hidden'} bg-emerald-50 border border-emerald-200 rounded-2xl p-6 text-center space-y-4">
+                        <div class="w-14 h-14 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto text-2xl">
+                            <i class="fa-solid fa-circle-check"></i>
+                        </div>
+                        <div>
+                            <h2 class="text-lg font-bold text-emerald-900">전자서명이 제출되었습니다</h2>
+                            <p id="parentCompletedMeta" class="text-xs sm:text-sm text-emerald-700 mt-1">
+                                ${doc.signedAt ? `제출 일시: ${doc.signedAt}` : '담임 선생님께 정상적으로 전달되었습니다.'}
+                            </p>
+                        </div>
+                        <button type="button" onclick="downloadDocPdf(currentParentDoc, true)" class="inline-flex items-center px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl shadow-sm transition">
+                            <i class="fa-solid fa-download mr-1.5"></i> 서명된 사본 PDF 저장
+                        </button>
+                    </section>
+                </main>
+            `;
+
+            // 페이지 이미지 사전 로드 (완료 문서면 합성된 이미지 표시)
+            const sourcePages = isCompleted && doc.signedPages ? doc.signedPages : doc.pages;
+            parentBaseImages = [];
+            let loadedCount = 0;
+
+            sourcePages.forEach((src, i) => {
+                const img = new Image();
+                img.onload = () => {
+                    loadedCount++;
+                    if (loadedCount === sourcePages.length) {
+                        renderCurrentParentPage();
+                        if (!isCompleted) {
+                            setupOverlayPointerEvents();
+                            setupStageResizeObserver();
+                        }
+                    }
+                };
+                img.src = src;
+                parentBaseImages[i] = img;
+            });
+        }
+
+        function hideGuideHint() {
+            hintDismissed = true;
+            const el = document.getElementById('signGuideHint');
+            if (el) el.classList.add('hidden');
+        }
+
+        function setParentToolMode(mode) {
+            parentToolMode = mode;
+            const overlay = document.getElementById('pdfOverlayCanvas');
+            const btnSign = document.getElementById('btnModeSign');
+            const btnScroll = document.getElementById('btnModeScroll');
+
+            if (mode === 'sign') {
+                overlay.classList.remove('sign-canvas-scroll');
+                overlay.classList.add('sign-canvas-active');
+                btnSign.className = 'px-3 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition flex items-center gap-1.5 bg-indigo-600 text-white shadow-sm';
+                btnScroll.className = 'px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition flex items-center gap-1.5 text-slate-600 hover:text-slate-900';
+            } else {
+                overlay.classList.remove('sign-canvas-active');
+                overlay.classList.add('sign-canvas-scroll');
+                btnScroll.className = 'px-3 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition flex items-center gap-1.5 bg-indigo-600 text-white shadow-sm';
+                btnSign.className = 'px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition flex items-center gap-1.5 text-slate-600 hover:text-slate-900';
+            }
+        }
+
+        function setParentPenColor(color) {
+            parentPenColor = color;
+            document.getElementById('colorBlack').className = color === '#0f172a'
+                ? 'w-6 h-6 rounded-full bg-slate-900 ring-2 ring-offset-2 ring-indigo-600 transition'
+                : 'w-6 h-6 rounded-full bg-slate-900 ring-0 ring-offset-2 ring-indigo-600 transition';
+            document.getElementById('colorBlue').className = color === '#1d4ed8'
+                ? 'w-6 h-6 rounded-full bg-blue-700 ring-2 ring-offset-2 ring-indigo-600 transition'
+                : 'w-6 h-6 rounded-full bg-blue-700 ring-0 ring-offset-2 ring-indigo-600 transition';
+            setParentToolMode('sign');
+        }
+
+        function setParentPenWidth(w) {
+            parentPenWidth = w;
+            document.querySelectorAll('.pen-w-btn').forEach(btn => {
+                if (Number(btn.dataset.width) === w) {
+                    btn.className = 'pen-w-btn px-2 py-0.5 text-[11px] rounded border border-indigo-600 text-indigo-700 bg-indigo-50 font-bold';
+                } else {
+                    btn.className = 'pen-w-btn px-2 py-0.5 text-[11px] rounded border border-slate-300 text-slate-600 bg-white';
+                }
+            });
+            setParentToolMode('sign');
+        }
+
+        function changeParentPage(delta) {
+            const next = currentParentPage + delta;
+            if (next < 1 || next > parentBaseImages.length) return;
+            currentParentPage = next;
+            const ind = document.getElementById('parentPageIndicator');
+            if (ind) ind.textContent = `${currentParentPage} / ${parentBaseImages.length}`;
+            renderCurrentParentPage();
+        }
+
+        /**
+         * 현재 페이지의 PDF 이미지를 base 캔버스에 그리고,
+         * overlay 캔버스의 내부 해상도를 base 캔버스와 1:1 동일하게 설정
+         */
+        function renderCurrentParentPage() {
+            const img = parentBaseImages[currentParentPage - 1];
+            if (!img) return;
+
+            const base = document.getElementById('pdfBaseCanvas');
+            const overlay = document.getElementById('pdfOverlayCanvas');
+            base.width = img.width;
+            base.height = img.height;
+            const bCtx = base.getContext('2d');
+            bCtx.setTransform(1, 0, 0, 1, 0, 0);
+            bCtx.clearRect(0, 0, base.width, base.height);
+            bCtx.drawImage(img, 0, 0);
+
+            // 오버레이 캔버스 내부 해상도를 PDF 캔버스와 완벽히 동일하게 맞춤 (DPR 이중 스케일링 금지)
+            overlay.width = img.width;
+            overlay.height = img.height;
+            redrawOverlayCanvas(overlay, parentOverlayStrokes[currentParentPage] || []);
+        }
+
+        /**
+         * 창 크기 변경 시에도 오버레이가 PDF 캔버스와 100% 일치하도록 유지
+         */
+        function setupStageResizeObserver() {
+            const base = document.getElementById('pdfBaseCanvas');
+            const overlay = document.getElementById('pdfOverlayCanvas');
+            if (!base || !overlay) return;
+
+            if (parentResizeObserver) parentResizeObserver.disconnect();
+            if (window.ResizeObserver) {
+                parentResizeObserver = new ResizeObserver(() => {
+                    // CSS width:100%/height:100%로 이미 맞춰지지만 강제 리드로우 보장으로 선명도 유지
+                    redrawOverlayCanvas(overlay, parentOverlayStrokes[currentParentPage] || []);
+                });
+                parentResizeObserver.observe(base);
+            }
+            window.addEventListener('resize', () => {
+                redrawOverlayCanvas(overlay, parentOverlayStrokes[currentParentPage] || []);
+            });
+        }
+
+        /**
+         * Pointer Events 기반 1:1 정밀 좌표 계산
+         * 매 이벤트마다 getBoundingClientRect()를 새로 호출하여 1px 오차도 허용하지 않음
+         */
+        function getExactCanvasPoint(canvas, e) {
+            const rect = canvas.getBoundingClientRect();
+            const scaleX = canvas.width / rect.width;
+            const scaleY = canvas.height / rect.height;
+            return {
+                x: (e.clientX - rect.left) * scaleX,
+                y: (e.clientY - rect.top) * scaleY,
+                scaleX
+            };
+        }
+
+        function redrawOverlayCanvas(canvas, strokes) {
+            const ctx = canvas.getContext('2d');
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            for (const stroke of strokes) {
+                if (!stroke.points || stroke.points.length === 0) continue;
+                ctx.beginPath();
+                ctx.strokeStyle = stroke.color;
+                ctx.lineWidth = stroke.width;
+                ctx.lineCap = 'round';
+                ctx.lineJoin = 'round';
+
+                const first = stroke.points[0];
+                ctx.moveTo(first.x, first.y);
+                if (stroke.points.length === 1) {
+                    // 짧은 터치(점) 찍기 지원
+                    ctx.lineTo(first.x + 0.01, first.y + 0.01);
+                } else {
+                    for (let i = 1; i < stroke.points.length; i++) {
+                        ctx.lineTo(stroke.points[i].x, stroke.points[i].y);
+                    }
+                }
+                ctx.stroke();
+            }
+        }
+
+        function setupOverlayPointerEvents() {
+            const overlay = document.getElementById('pdfOverlayCanvas');
+            if (!overlay) return;
+
+            overlay.addEventListener('pointerdown', (e) => {
+                if (parentToolMode !== 'sign') return;
+                if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+
+                e.preventDefault();
+                if (!hintDismissed) hideGuideHint();
+
+                overlay.setPointerCapture(e.pointerId);
+                activePointerId = e.pointerId;
+                isPointerDrawing = true;
+
+                const pt = getExactCanvasPoint(overlay, e);
+                if (!parentOverlayStrokes[currentParentPage]) {
+                    parentOverlayStrokes[currentParentPage] = [];
+                }
+
+                // 화면에 보이는 굵기가 균일하도록 scaleX를 곱해 내부 해상도 굵기 계산
+                activeStroke = {
+                    color: parentPenColor,
+                    width: parentPenWidth * pt.scaleX,
+                    points: [{ x: pt.x, y: pt.y }]
+                };
+                parentOverlayStrokes[currentParentPage].push(activeStroke);
+                redrawOverlayCanvas(overlay, parentOverlayStrokes[currentParentPage]);
+            });
+
+            overlay.addEventListener('pointermove', (e) => {
+                if (!isPointerDrawing || e.pointerId !== activePointerId || !activeStroke) return;
+                e.preventDefault();
+
+                const pt = getExactCanvasPoint(overlay, e);
+                activeStroke.points.push({ x: pt.x, y: pt.y });
+
+                const ctx = overlay.getContext('2d');
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                const len = activeStroke.points.length;
+                if (len >= 2) {
+                    const prev = activeStroke.points[len - 2];
+                    ctx.beginPath();
+                    ctx.strokeStyle = activeStroke.color;
+                    ctx.lineWidth = activeStroke.width;
+                    ctx.lineCap = 'round';
+                    ctx.lineJoin = 'round';
+                    ctx.moveTo(prev.x, prev.y);
+                    ctx.lineTo(pt.x, pt.y);
+                    ctx.stroke();
+                }
+            });
+
+            const finishStroke = (e) => {
+                if (!isPointerDrawing || e.pointerId !== activePointerId) return;
+                isPointerDrawing = false;
+                activeStroke = null;
+                activePointerId = null;
+                try {
+                    overlay.releasePointerCapture(e.pointerId);
+                } catch (_) {}
+            };
+
+            overlay.addEventListener('pointerup', finishStroke);
+            overlay.addEventListener('pointercancel', finishStroke);
+        }
+
+        function undoParentStroke() {
+            const list = parentOverlayStrokes[currentParentPage];
+            if (!list || list.length === 0) return;
+            list.pop();
+            const overlay = document.getElementById('pdfOverlayCanvas');
+            redrawOverlayCanvas(overlay, list);
+        }
+
+        function clearParentPageStrokes() {
+            parentOverlayStrokes[currentParentPage] = [];
+            const overlay = document.getElementById('pdfOverlayCanvas');
+            redrawOverlayCanvas(overlay, []);
+        }
+
+        /**
+         * 제출 시 모든 페이지의 PDF 캔버스와 투명 오버레이 서명 데이터를 1:1 해상도로 합성
+         */
+        async function submitParentSignature() {
+            if (!hasAnySignature(parentOverlayStrokes)) {
+                showToast("문서의 '보호자 (인)' 위에 직접 서명해 주세요.", true);
+                return;
+            }
+
+            const signedPages = [];
+            for (let p = 1; p <= parentBaseImages.length; p++) {
+                const baseImg = parentBaseImages[p - 1];
+                const tempCanvas = document.createElement('canvas');
+                tempCanvas.width = baseImg.width;
+                tempCanvas.height = baseImg.height;
+                const ctx = tempCanvas.getContext('2d');
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                ctx.drawImage(baseImg, 0, 0);
+
+                const strokes = parentOverlayStrokes[p] || [];
+                if (strokes.length > 0) {
+                    const ovCanvas = document.createElement('canvas');
+                    ovCanvas.width = baseImg.width;
+                    ovCanvas.height = baseImg.height;
+                    redrawOverlayCanvas(ovCanvas, strokes);
+                    ctx.drawImage(ovCanvas, 0, 0);
+                }
+                signedPages.push(tempCanvas.toDataURL('image/jpeg', 0.85));
+            }
+
+            const docs = getDocs();
+            const idx = docs.findIndex(d => d.id === currentParentDoc.id);
+            if (idx === -1) return;
+
+            const signedAt = formatNow();
+            docs[idx].status = 'completed';
+            docs[idx].signedAt = signedAt;
+            docs[idx].signedPages = signedPages;
+
+            if (!saveDocs(docs)) return;
+
+            currentParentDoc = docs[idx];
+            if (parentResizeObserver) parentResizeObserver.disconnect();
+
+            // 완료 화면 전환
+            const badge = document.getElementById('parentStatusBadge');
+            badge.textContent = '서명 완료';
+            badge.className = 'shrink-0 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
+            document.getElementById('parentToolbar').classList.add('hidden');
+            document.getElementById('signGuideHint').classList.add('hidden');
+            document.getElementById('parentSubmitSection').classList.add('hidden');
+            document.getElementById('parentCompletedSection').classList.remove('hidden');
+            document.getElementById('parentCompletedMeta').textContent = `제출 일시: ${signedAt}`;
+
+            const overlay = document.getElementById('pdfOverlayCanvas');
+            overlay.classList.remove('sign-canvas-active', 'sign-canvas-scroll');
+            overlay.classList.add('pointer-events-none');
+
+            // 화면에 합성된 최종 이미지로 교체
+            let loaded = 0;
+            parentBaseImages = [];
+            signedPages.forEach((src, i) => {
+                const img = new Image();
+                img.onload = () => {
+                    loaded++;
+                    if (loaded === signedPages.length) {
+                        parentOverlayStrokes = {};
+                        renderCurrentParentPage();
+                    }
+                };
+                img.src = src;
+                parentBaseImages[i] = img;
+            });
+
+            showToast('전자서명 제출이 완료되었습니다!');
+        }
+
+        // ==========================================
+        // 4. 교사 모드 PIN 로그인
+        // ==========================================
+        function renderTeacherLogin() {
+            document.getElementById('appRoot').innerHTML = `
+                <main class="flex-1 flex items-center justify-center p-4 bg-slate-100">
+                    <div class="bg-white border border-slate-200 rounded-2xl shadow-lg max-w-sm w-full p-7 space-y-6">
+                        <div class="text-center space-y-2">
+                            <div class="w-12 h-12 rounded-2xl bg-indigo-600 text-white flex items-center justify-center mx-auto text-xl shadow-sm">
+                                <i class="fa-solid fa-lock"></i>
+                            </div>
+                            <h1 class="text-xl font-bold text-slate-800">교사 관리 로그인</h1>
+                            <p class="text-xs text-slate-500">온라인 결석계 전자서명 시스템<br>(초기 비밀번호: <span class="font-bold text-indigo-600">0000</span>)</p>
+                        </div>
+
+                        <form id="pinLoginForm" class="space-y-4">
+                            <input type="password" id="pinInput" inputmode="numeric" maxlength="10" placeholder="비밀번호(PIN) 입력" autofocus
+                                class="w-full px-4 py-3 text-center text-lg tracking-widest border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                            <button type="submit" class="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold rounded-xl shadow-sm transition">
+                                로그인
+                            </button>
+                        </form>
+                    </div>
+                </main>
+            `;
+
+            document.getElementById('pinLoginForm').addEventListener('submit', (e) => {
+                e.preventDefault();
+                if (document.getElementById('pinInput').value.trim() === getTeacherPin()) {
+                    sessionStorage.setItem(SESSION_AUTH_KEY, 'true');
+                    renderTeacherDashboard();
+                    showToast('교사 모드로 로그인되었습니다.');
+                } else {
+                    showToast('비밀번호가 일치하지 않습니다.', true);
+                    document.getElementById('pinInput').value = '';
+                    document.getElementById('pinInput').focus();
+                }
+            });
+        }
+
+        // ==========================================
+        // 5. 교사 관리 대시보드 (PDF 단독 초간소화 업로드)
+        // ==========================================
+        function renderTeacherDashboard() {
+            document.getElementById('appRoot').innerHTML = `
+                <header class="bg-white border-b border-slate-200 sticky top-0 z-30 no-print shadow-sm">
+                    <div class="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+                        <div class="flex items-center space-x-3">
+                            <div class="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-sm">
+                                <i class="fa-solid fa-file-signature text-base"></i>
+                            </div>
+                            <div>
+                                <h1 class="text-base font-bold text-slate-800 leading-tight">결석계 관리 대시보드</h1>
+                                <p class="text-[11px] text-slate-500 hidden sm:block">PDF 파일만 올리면 학부모 직접 서명 링크가 즉시 생성됩니다</p>
+                            </div>
+                        </div>
+
+                        <div class="flex items-center space-x-2">
+                            <button onclick="openPinModal()" class="px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg border border-slate-200 transition">
+                                <i class="fa-solid fa-key mr-1"></i> 비밀번호 변경
+                            </button>
+                            <button onclick="logoutTeacher()" class="px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 rounded-lg border border-rose-200 transition">
+                                <i class="fa-solid fa-right-from-bracket mr-1"></i> 잠금
+                            </button>
+                        </div>
+                    </div>
+                </header>
+
+                <main class="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6 no-print">
+                    <!-- 초간소화 PDF 전용 업로드 + 샘플 생성 -->
+                    <section class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6 space-y-4">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <h2 class="text-sm font-bold text-slate-800 flex items-center">
+                                <i class="fa-solid fa-cloud-arrow-up text-indigo-600 mr-2"></i> 새 결석계 등록 (PDF 파일 첨부만으로 자동 등록)
+                            </h2>
+                            <button type="button" onclick="createSampleAbsenceDoc()"
+                                class="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded-lg text-xs font-bold transition flex items-center gap-1.5">
+                                <i class="fa-solid fa-wand-magic-sparkles"></i> 테스트용 샘플 결석계 생성
+                            </button>
+                        </div>
+
+                        <div id="dropZone" class="border-2 border-dashed border-indigo-200 bg-indigo-50/30 hover:bg-indigo-50/70 hover:border-indigo-400 rounded-2xl p-8 sm:p-10 text-center transition cursor-pointer">
+                            <input type="file" id="pdfFileInput" accept="application/pdf" class="hidden">
+                            <div class="w-12 h-12 rounded-2xl bg-white text-rose-500 shadow-sm flex items-center justify-center mx-auto text-2xl mb-3">
+                                <i class="fa-solid fa-file-pdf"></i>
+                            </div>
+                            <p class="text-sm sm:text-base font-bold text-slate-800">결석계 PDF 파일을 이곳에 드래그하거나 클릭하여 선택하세요</p>
+                            <p class="text-xs text-slate-500 mt-1.5">파일명과 업로드 일시가 자동 등록되며 학부모 링크가 즉시 생성됩니다.</p>
+                        </div>
+                        <div id="uploadProgress" class="hidden text-center text-xs font-medium text-indigo-600">
+                            <i class="fa-solid fa-spinner fa-spin mr-1.5"></i> PDF 변환 및 등록 중입니다...
+                        </div>
+                    </section>
+
+                    <!-- 요약 통계 -->
+                    <div class="grid grid-cols-3 gap-3 sm:gap-4">
+                        <div class="bg-white rounded-xl p-4 border border-slate-200 shadow-sm text-center sm:text-left sm:flex items-center justify-between">
+                            <span class="text-xs text-slate-500 font-medium">전체 문서</span>
+                            <span id="statTotal" class="block sm:inline text-xl font-bold text-slate-800 mt-1 sm:mt-0">0</span>
+                        </div>
+                        <div class="bg-white rounded-xl p-4 border border-slate-200 shadow-sm text-center sm:text-left sm:flex items-center justify-between">
+                            <span class="text-xs text-amber-600 font-medium">서명 대기</span>
+                            <span id="statPending" class="block sm:inline text-xl font-bold text-amber-600 mt-1 sm:mt-0">0</span>
+                        </div>
+                        <div class="bg-white rounded-xl p-4 border border-slate-200 shadow-sm text-center sm:text-left sm:flex items-center justify-between">
+                            <span class="text-xs text-emerald-600 font-medium">서명 완료</span>
+                            <span id="statCompleted" class="block sm:inline text-xl font-bold text-emerald-600 mt-1 sm:mt-0">0</span>
+                        </div>
+                    </div>
+
+                    <!-- 결석계 목록 -->
+                    <section class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+                        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-100">
+                            <h2 class="text-sm font-bold text-slate-800 flex items-center">
+                                <i class="fa-solid fa-list-check text-indigo-600 mr-2"></i> 결석계 목록
+                            </h2>
+                            <div class="flex items-center gap-2">
+                                <input type="text" id="searchInput" oninput="renderDocList()" placeholder="파일명 검색..."
+                                    class="px-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                                <button onclick="clearAllDocs()" class="text-xs text-rose-500 hover:underline px-2 shrink-0">전체 삭제</button>
+                            </div>
+                        </div>
+                        <div id="docListContainer" class="space-y-3"></div>
+                    </section>
+                </main>
+
+                <!-- 문서 확인 / 인쇄 / PDF 저장 모달 -->
+                <div id="viewDocModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4">
+                    <div class="bg-white rounded-2xl shadow-2xl max-w-4xl w-full max-h-[92vh] flex flex-col overflow-hidden">
+                        <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between no-print">
+                            <div class="min-w-0">
+                                <h3 id="modalTitle" class="text-base font-bold text-slate-800 truncate">문서 미리보기</h3>
+                                <p id="modalSubtitle" class="text-xs text-slate-500 mt-0.5">-</p>
+                            </div>
+                            <button onclick="closeViewModal()" class="text-slate-400 hover:text-slate-700 p-1.5 rounded-lg hover:bg-slate-100">
+                                <i class="fa-solid fa-xmark text-xl"></i>
+                            </button>
+                        </div>
+
+                        <div class="flex-1 overflow-y-auto p-4 sm:p-5 bg-slate-100 flex flex-col items-center space-y-3 no-print">
+                            <div id="modalPageNav" class="hidden flex items-center space-x-3 bg-white px-3 py-1.5 rounded-full shadow-sm border border-slate-200">
+                                <button onclick="changeModalPage(-1)" class="text-slate-600 hover:text-indigo-600"><i class="fa-solid fa-chevron-left"></i></button>
+                                <span id="modalPageIndicator" class="text-xs font-bold text-slate-700">1 / 1</span>
+                                <button onclick="changeModalPage(1)" class="text-slate-600 hover:text-indigo-600"><i class="fa-solid fa-chevron-right"></i></button>
+                            </div>
+                            <img id="modalPreviewImg" class="max-w-full h-auto shadow-md bg-white rounded" alt="문서 미리보기" />
+                        </div>
+
+                        <div class="px-5 py-3.5 border-t border-slate-200 bg-white flex flex-wrap items-center justify-end gap-2 no-print">
+                            <button onclick="closeViewModal()" class="px-4 py-2 text-xs sm:text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg border border-slate-200">닫기</button>
+                            <button onclick="printCurrentModalDoc()" class="px-4 py-2 text-xs sm:text-sm font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg border border-slate-300">
+                                <i class="fa-solid fa-print mr-1.5"></i> 인쇄하기
+                            </button>
+                            <button onclick="downloadDocPdf(currentModalDoc, false)" class="px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-sm">
+                                <i class="fa-solid fa-file-arrow-down mr-1.5"></i> PDF 저장
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 인쇄 전용 컨테이너 -->
+                <div id="printArea" class="hidden"></div>
+
+                <!-- 비밀번호 변경 모달 -->
+                <div id="pinModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 no-print">
+                    <div class="bg-white rounded-2xl shadow-xl max-w-sm w-full p-6 space-y-4">
+                        <h3 class="text-base font-bold text-slate-800">교사 비밀번호(PIN) 변경</h3>
+                        <form id="changePinForm" class="space-y-3">
+                            <div>
+                                <label class="block text-xs font-semibold text-slate-600 mb-1">새 비밀번호</label>
+                                <input type="password" id="newPinInput" inputmode="numeric" required placeholder="예: 1234"
+                                    class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                            </div>
+                            <div class="flex justify-end gap-2 pt-2">
+                                <button type="button" onclick="closePinModal()" class="px-4 py-2 text-xs font-medium text-slate-600 bg-slate-100 rounded-lg">취소</button>
+                                <button type="submit" class="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-lg">저장</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            `;
+
+            setupTeacherEvents();
+            renderDocList();
+        }
+
+        function setupTeacherEvents() {
+            const dropZone = document.getElementById('dropZone');
+            const input = document.getElementById('pdfFileInput');
+
+            dropZone.addEventListener('click', () => input.click());
+            input.addEventListener('change', (e) => {
+                if (e.target.files.length > 0) handleAutoUploadPdf(e.target.files[0]);
+                e.target.value = '';
+            });
+
+            dropZone.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                dropZone.classList.add('border-indigo-500', 'bg-indigo-50');
+            });
+            dropZone.addEventListener('dragleave', () => {
+                dropZone.classList.remove('border-indigo-500', 'bg-indigo-50');
+            });
+            dropZone.addEventListener('drop', (e) => {
+                e.preventDefault();
+                dropZone.classList.remove('border-indigo-500', 'bg-indigo-50');
+                const file = e.dataTransfer.files[0];
+                if (file && file.type === 'application/pdf') {
+                    handleAutoUploadPdf(file);
+                } else {
+                    showToast('PDF 파일만 첨부할 수 있습니다.', true);
+                }
+            });
+
+            document.getElementById('changePinForm').addEventListener('submit', (e) => {
+                e.preventDefault();
+                const np = document.getElementById('newPinInput').value.trim();
+                if (!np) return;
+                setTeacherPin(np);
+                closePinModal();
+                showToast('비밀번호가 변경되었습니다.');
+            });
+        }
+
+        function logoutTeacher() {
+            sessionStorage.removeItem(SESSION_AUTH_KEY);
+            renderTeacherLogin();
+        }
+        function openPinModal() {
+            document.getElementById('newPinInput').value = '';
+            document.getElementById('pinModal').classList.remove('hidden');
+        }
+        function closePinModal() {
+            document.getElementById('pinModal').classList.add('hidden');
+        }
+        function closeViewModal() {
+            document.getElementById('viewDocModal').classList.add('hidden');
+        }
+
+        /**
+         * 테스트용 샘플 결석계 자동 생성 (실제 '보호자 (인)' 서명란 포함)
+         */
+        function createSampleAbsenceDoc() {
+            const c = document.createElement('canvas');
+            c.width = 1000;
+            c.height = 1414; // A4 비율
+            const ctx = c.getContext('2d');
+
+            // 배경
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, c.width, c.height);
+
+            // 테두리
+            ctx.strokeStyle = '#334155';
+            ctx.lineWidth = 3;
+            ctx.strokeRect(60, 60, c.width - 120, c.height - 120);
+
+            // 제목
+            ctx.fillStyle = '#0f172a';
+            ctx.textAlign = 'center';
+            ctx.font = 'bold 48px Pretendard, sans-serif';
+            ctx.fillText('결 석 신 고 서', c.width / 2, 160);
+
+            // 표 그리기
+            const startX = 110;
+            const startY = 230;
+            const tableW = c.width - 220;
+            ctx.strokeStyle = '#475569';
+            ctx.lineWidth = 2;
+
+            const rows = [
+                { h: 75, label: '학  년 / 반 / 번', val: '2학년  3반  15번' },
+                { h: 75, label: '성          명', val: '김 민 수' },
+                { h: 75, label: '결  석  기  간', val: '2026년 12월 29일 (1일간)' },
+                { h: 75, label: '결  석  구  분', val: '질병결석' },
+                { h: 240, label: '결  석  사  유', val: '고열 및 감기 증상으로 인한 병원 진료 및 휴식' },
+                { h: 120, label: '첨  부  서  류', val: '진료확인서 1부' },
+            ];
+
+            let y = startY;
+            ctx.textAlign = 'left';
+            rows.forEach(r => {
+                ctx.strokeRect(startX, y, 220, r.h);
+                ctx.strokeRect(startX + 220, y, tableW - 220, r.h);
+                ctx.fillStyle = '#f8fafc';
+                ctx.fillRect(startX + 1, y + 1, 218, r.h - 2);
+
+                ctx.fillStyle = '#1e293b';
+                ctx.font = 'bold 24px Pretendard, sans-serif';
+                ctx.textAlign = 'center';
+                ctx.fillText(r.label, startX + 110, y + r.h / 2 + 8);
+
+                ctx.fillStyle = '#334155';
+                ctx.font = '24px Pretendard, sans-serif';
+                ctx.textAlign = 'left';
+                ctx.fillText(r.val, startX + 250, y + r.h / 2 + 8);
+                y += r.h;
+            });
+
+            // 안내 문구
+            ctx.fillStyle = '#0f172a';
+            ctx.textAlign = 'center';
+            ctx.font = '28px Pretendard, sans-serif';
+            ctx.fillText('위와 같이 결석하였기에 보호자 연서로 신고합니다.', c.width / 2, 1020);
+
+            ctx.font = '26px Pretendard, sans-serif';
+            ctx.fillText('2026년  12월  29일', c.width / 2, 1110);
+
+            // 보호자 (인) 서명 영역 강조
+            ctx.textAlign = 'right';
+            ctx.font = 'bold 30px Pretendard, sans-serif';
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText('보 호 자 :    김 철 수    (인)', c.width - 140, 1210);
+
+            // 은은한 서명 안내 박스
+            ctx.strokeStyle = '#94a3b8';
+            ctx.setLineDash([6, 6]);
+            ctx.lineWidth = 2;
+            ctx.strokeRect(c.width - 270, 1155, 145, 90);
+            ctx.setLineDash([]);
+
+            ctx.textAlign = 'center';
+            ctx.font = 'bold 30px Pretendard, sans-serif';
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText('○ ○ 중 학 교 장  귀하', c.width / 2, 1300);
+
+            const sampleDoc = {
+                id: 'DOC-' + Date.now().toString(36).toUpperCase(),
+                title: '[샘플] 2-3 김민수 질병결석계',
+                fileName: 'sample_absence.pdf',
+                createdAt: formatNow(),
+                pages: [c.toDataURL('image/jpeg', 0.85)],
+                status: 'pending',
+                signedPages: null,
+                signedAt: null
+            };
+
+            const docs = getDocs();
+            docs.unshift(sampleDoc);
+            if (saveDocs(docs)) {
+                renderDocList();
+                showToast('샘플 결석계가 생성되었습니다! [미리보기]에서 직접 서명해 보세요.');
+            }
+        }
+
+        async function handleAutoUploadPdf(file) {
+            const progress = document.getElementById('uploadProgress');
+            progress.classList.remove('hidden');
+            try {
+                const arrayBuffer = await file.arrayBuffer();
+                const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+                const pages = [];
+
+                for (let i = 1; i <= pdf.numPages; i++) {
+                    const page = await pdf.getPage(i);
+                    const viewport = page.getViewport({ scale: 1.5 });
+                    const canvas = document.createElement('canvas');
+                    canvas.width = viewport.width;
+                    canvas.height = viewport.height;
+                    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+                    pages.push(canvas.toDataURL('image/jpeg', 0.78));
+                }
+
+                const newDoc = {
+                    id: 'DOC-' + Date.now().toString(36).toUpperCase(),
+                    title: removeExtension(file.name),
+                    fileName: file.name,
+                    createdAt: formatNow(),
+                    pages,
+                    status: 'pending',
+                    signedPages: null,
+                    signedAt: null
+                };
+
+                const docs = getDocs();
+                docs.unshift(newDoc);
+                if (saveDocs(docs)) {
+                    renderDocList();
+                    showToast(`'${newDoc.title}' 등록 완료! 학부모 링크를 복사해 전달하세요.`);
+                }
+            } catch (err) {
+                console.error(err);
+                showToast('PDF 파일을 처리하는 중 오류가 발생했습니다.', true);
+            } finally {
+                progress.classList.add('hidden');
+            }
+        }
+
+        function renderDocList() {
+            const docs = getDocs();
+            const q = (document.getElementById('searchInput')?.value || '').trim().toLowerCase();
+
+            document.getElementById('statTotal').textContent = docs.length;
+            document.getElementById('statPending').textContent = docs.filter(d => d.status === 'pending').length;
+            document.getElementById('statCompleted').textContent = docs.filter(d => d.status === 'completed').length;
+
+            const filtered = docs.filter(d => d.title.toLowerCase().includes(q));
+            const container = document.getElementById('docListContainer');
+
+            if (filtered.length === 0) {
+                container.innerHTML = `
+                    <div class="py-12 text-center border-2 border-dashed border-slate-200 rounded-xl">
+                        <i class="fa-regular fa-folder-open text-3xl text-slate-300 mb-2"></i>
+                        <p class="text-sm text-slate-500">등록된 결석계가 없습니다.</p>
+                    </div>
+                `;
+                return;
+            }
+
+            const baseUrl = window.location.href.split('?')[0];
+            container.innerHTML = filtered.map(doc => {
+                const isDone = doc.status === 'completed';
+                const parentUrl = `${baseUrl}?mode=parent&id=${doc.id}`;
+                return `
+                    <div class="border border-slate-200 rounded-xl p-4 bg-slate-50/50 hover:border-indigo-300 transition space-y-3">
+                        <div class="flex items-start justify-between gap-2">
+                            <div class="min-w-0">
+                                <div class="flex items-center gap-2 flex-wrap">
+                                    <span class="text-sm font-bold text-slate-800 truncate">${doc.title}</span>
+                                    <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold ${isDone ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-700 border border-amber-200'}">
+                                        ${isDone ? '서명 완료' : '서명 대기중'}
+                                    </span>
+                                    <span class="text-[11px] text-slate-400">(${doc.pages.length}p)</span>
+                                </div>
+                                <p class="text-xs text-slate-500 mt-1">
+                                    업로드: ${doc.createdAt}
+                                    ${isDone && doc.signedAt ? ` · <span class="text-emerald-700 font-medium">서명 제출: ${doc.signedAt}</span>` : ''}
+                                </p>
+                            </div>
+                            <button onclick="deleteDoc('${doc.id}')" title="삭제" class="text-slate-400 hover:text-rose-500 p-1">
+                                <i class="fa-regular fa-trash-can"></i>
+                            </button>
+                        </div>
+
+                        <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/70">
+                            <button onclick="copyLink('${parentUrl}')" class="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-semibold transition flex items-center">
+                                <i class="fa-regular fa-copy mr-1.5"></i> 학부모 전송용 링크 복사
+                            </button>
+                            <a href="${parentUrl}" target="_blank" class="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-600 border border-slate-300 rounded-lg text-xs font-medium transition flex items-center">
+                                <i class="fa-solid fa-arrow-up-right-from-square mr-1.5"></i> 미리보기(학부모 화면)
+                            </a>
+                            ${isDone ? `
+                                <button onclick="openViewModal('${doc.id}')" class="ml-auto px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold shadow-sm transition flex items-center">
+                                    <i class="fa-solid fa-file-circle-check mr-1.5"></i> 서명 문서 확인 / 인쇄
+                                </button>
+                            ` : ''}
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        function copyLink(url) {
+            const temp = document.createElement('input');
+            temp.value = url;
+            document.body.appendChild(temp);
+            temp.select();
+            document.execCommand('copy');
+            document.body.removeChild(temp);
+            showToast('학부모 전송용 링크가 복사되었습니다!');
+        }
+
+        function deleteDoc(id) {
+            if (!confirm('이 결석계를 삭제하시겠습니까?')) return;
+            saveDocs(getDocs().filter(d => d.id !== id));
+            renderDocList();
+            showToast('삭제되었습니다.');
+        }
+
+        function clearAllDocs() {
+            if (!confirm('모든 결석계 데이터를 삭제하시겠습니까?')) return;
+            localStorage.removeItem(STORAGE_DOCS_KEY);
+            renderDocList();
+            showToast('전체 삭제되었습니다.');
+        }
+
+        // ==========================================
+        // 6. 교사 확인 모달 / 인쇄 / PDF 다운로드
+        // ==========================================
+        function openViewModal(docId) {
+            const doc = getDocs().find(d => d.id === docId);
+            if (!doc) return;
+            currentModalDoc = doc;
+            currentModalPage = 1;
+
+            const pages = doc.signedPages || doc.pages;
+            document.getElementById('modalTitle').textContent = doc.title;
+            document.getElementById('modalSubtitle').textContent = `업로드: ${doc.createdAt} · 서명 제출: ${doc.signedAt || '-'}`;
+            document.getElementById('modalPreviewImg').src = pages[0];
+
+            const nav = document.getElementById('modalPageNav');
+            if (pages.length > 1) {
+                nav.classList.remove('hidden');
+                document.getElementById('modalPageIndicator').textContent = `1 / ${pages.length}`;
+            } else {
+                nav.classList.add('hidden');
+            }
+            document.getElementById('viewDocModal').classList.remove('hidden');
+        }
+
+        function changeModalPage(delta) {
+            if (!currentModalDoc) return;
+            const pages = currentModalDoc.signedPages || currentModalDoc.pages;
+            const next = currentModalPage + delta;
+            if (next < 1 || next > pages.length) return;
+            currentModalPage = next;
+            document.getElementById('modalPageIndicator').textContent = `${currentModalPage} / ${pages.length}`;
+            document.getElementById('modalPreviewImg').src = pages[currentModalPage - 1];
+        }
+
+        function printCurrentModalDoc() {
+            if (!currentModalDoc) return;
+            const pages = currentModalDoc.signedPages || currentModalDoc.pages;
+            const printArea = document.getElementById('printArea');
+            printArea.innerHTML = '';
+            pages.forEach(src => {
+                const img = document.createElement('img');
+                img.src = src;
+                printArea.appendChild(img);
+            });
+            printArea.classList.remove('hidden');
+            setTimeout(() => {
+                window.print();
+                printArea.classList.add('hidden');
+            }, 150);
+        }
+
+        async function downloadDocPdf(doc, isParentCopy = false) {
+            if (!doc) return;
+            try {
+                showToast('서명된 PDF 파일을 생성 중입니다...');
+                const { jsPDF } = window.jspdf;
+                const pages = doc.signedPages || doc.pages;
+                let pdf = null;
+
+                for (let i = 0; i < pages.length; i++) {
+                    const img = await new Promise((resolve) => {
+                        const im = new Image();
+                        im.onload = () => resolve(im);
+                        im.src = pages[i];
+                    });
+                    const orientation = img.width > img.height ? 'landscape' : 'portrait';
+                    if (i === 0) {
+                        pdf = new jsPDF({ orientation, unit: 'mm', format: 'a4' });
+                    } else {
+                        pdf.addPage('a4', orientation);
+                    }
+                    const pageW = pdf.internal.pageSize.getWidth();
+                    const pageH = pdf.internal.pageSize.getHeight();
+                    const ratio = Math.min(pageW / img.width, pageH / img.height);
+                    const rw = img.width * ratio;
+                    const rh = img.height * ratio;
+                    pdf.addImage(pages[i], 'JPEG', (pageW - rw) / 2, (pageH - rh) / 2, rw, rh);
+                }
+
+                const suffix = isParentCopy ? '_사본' : '_서명완료';
+                pdf.save(`${doc.title}${suffix}.pdf`);
+                showToast('PDF 파일이 저장되었습니다.');
+            } catch (err) {
+                console.error(err);
+                showToast('PDF 저장 중 오류가 발생했습니다.', true);
+            }
+        }
+    </script>
+</body>
+</html>
